@@ -233,6 +233,19 @@
                         "output": ["text"]
                     }
                 },
+                "gemini-4-neon": {
+                    "name": "Foundry Gemini 4 Neon",
+                    "limit": {
+                        "context": 1048576,
+                        "output": 65536
+                    },
+                    "modelID": "ri.language-model-service..language-model.gemini-4-neon",
+                    "capabilities": {
+                        "tools": true,
+                        "input": ["text"],
+                        "output": ["text"]
+                    }
+                },
                 "gemini-3-8-flash": {
                     "name": "Foundry Gemini 3.8 Flash",
                     "limit": {
