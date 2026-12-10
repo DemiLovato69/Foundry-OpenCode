@@ -42,6 +42,7 @@ test("native config preserves proxy model IDs, title model, permissions, and dis
   });
   for (const [key, rid, output] of [
     ["gemini-4-argon", "ri.language-model-service..language-model.gemini-4-argon", 32768],
+    ["gemini-4-neon", "ri.language-model-service..language-model.gemini-4-neon", 65536],
     ["gemini-3-8-flash", "ri.language-model-service..language-model.gemini-3-8-flash", 65536],
   ]) {
     const model = config.providers["palantir-google"].models[key];
