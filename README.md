@@ -82,7 +82,7 @@ Indexing is incremental (output in `.opencode/sync-index.log`). A worktree witho
 
 Install/update can also add the opt-in Git alias `git sync-worktrees` for the same command; `git sync-worktrees --gen-rag` passes the option through. Uninstall removes known worktree links and indexes, and removes the alias if it is still the installer's. Unrecorded token backups remain for manual review.
 
-New RAG setups also skip `.nx`, `.palantir`, `osdk-output` and `generated-imports`, which hold build caches, local ontology state and generated SDKs, and send 4 embedding requests at a time (about 1.7x faster than 2). Update upgrades an earlier installer `rag.json` in place with a backup and reindexes, keeping RAG enabled even if that reindex fails; a hand-edited one is left alone.
+RAG skips `.nx`, `.palantir`, `osdk-output` and `generated-imports` and sends 4 embedding requests at a time. Install and update back up and replace edited `.opencode/.gitignore` files. For RAG-enabled folders they also replace edited `package.json`, `patch-opencode-rag.mjs`, `rag-cli.mjs` and `rag.json`, and let npm regenerate incompatible lockfiles. Matching setups reuse the existing index.
 
 - Remove installed tools, configs, credentials and session data permanently
 `foundry-opencode uninstall --yes` (review first with `foundry-opencode uninstall --dry-run`). On a Homebrew install this leaves the installer executables in place. To remove **only** the Homebrew installer GUI and CLI and keep your data, run `HOMEBREW_NO_AUTOREMOVE=1 brew uninstall DemiLovato69/tap/foundry-opencode`.

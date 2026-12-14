@@ -10,8 +10,7 @@ const PACKAGE: &str = r#"{"private":true,"type":"module","scripts":{"postinstall
 const LEGACY_PLUGIN: &str = include_str!("legacy-rag-plugin.txt");
 const PATCH: &str = include_str!("rag-patch.mjs");
 const CLI: &str = include_str!("rag-cli.mjs");
-const LEGACY_IGNORE: &str = "node_modules/\nrag_db/\nrag_db.backup-*/\nrag_db_tmp/\nopencode-rag.log\nruntime-overrides.json\n";
-const IGNORE: &str = "*\n!commands/\n!commands/**\n";
+pub(crate) const IGNORE: &str = "*\n!commands/\n!commands/**\n";
 // Build caches, local ontology state and generated SDKs churn on every build and crowd out source code.
 const EXCLUDE_DIRS: [&str; 11] = [
     "node_modules",
@@ -62,15 +61,22 @@ fn rag_config(base_url: &str, exclude_dirs: &[&str], concurrency: u32) -> String
     )
 }
 
+fn lock_matches(path: &Path) -> eyre::Result<bool> {
+    let bytes = fs::read(path)?;
+    let package: Value = serde_json::from_str(PACKAGE)?;
+    Ok(serde_json::from_slice::<Value>(&bytes)
+        .is_ok_and(|lock| lock["packages"][""]["dependencies"] == package["dependencies"]))
+}
+
 pub fn ready(project: &Path, base_url: &str) -> bool {
-    files(project, base_url)
-        .iter()
-        .enumerate()
-        .all(|(index, (path, expected))| {
-            fs::read_to_string(path)
-                .is_ok_and(|text| text == *expected || index == 3 && text.ends_with(IGNORE))
-        })
-        && project.join(".opencode/rag_db").is_dir()
+    let lock = project.join(".opencode/package-lock.json");
+    files(project, base_url).iter().all(|(path, expected)| {
+        fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file())
+            && fs::read(path).is_ok_and(|bytes| bytes == expected.as_bytes())
+    }) && match fs::symlink_metadata(&lock) {
+        Ok(meta) => meta.is_file() && lock_matches(&lock).unwrap_or(false),
+        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+    } && project.join(".opencode/rag_db").is_dir()
         && project
             .join(".opencode/node_modules/opencode-rag-plugin/dist/cli/index.js")
             .is_file()
@@ -161,14 +167,8 @@ fn setup_files(
             directory.display()
         );
     }
-    let mut reused = 0;
-    let mut package_owned = false;
-    let mut rag_owned = false;
-    let mut missing = Vec::new();
-    let mut replace_cli = false;
-    let mut legacy_rag = false;
-    let mut legacy_ignore = false;
-    for (index, (path, expected)) in files.iter().enumerate() {
+    let mut changes = Vec::new();
+    for (path, expected) in &files {
         match fs::symlink_metadata(path) {
             Ok(metadata) => {
                 eyre::ensure!(
@@ -176,38 +176,17 @@ fn setup_files(
                     "Unsafe RAG file {}",
                     path.display()
                 );
-                reused += 1;
-                if index == 2 {
-                    replace_cli = fs::read(path)? != expected.as_bytes();
-                    continue;
-                }
-                let existing = fs::read_to_string(path)?;
-                // eyre::ensure!(
-                //     existing == *expected
-                //         || index == 3 && existing == LEGACY_IGNORE
-                //         || index == 3 && existing.ends_with(IGNORE)
-                //         || index == 4 && earlier(&existing, base_url),
-                //     "{} differs from the installer RAG file; not changing it",
-                //     path.display()
-                // )
-                    // ;
-                if index == 4 && earlier(&existing, base_url) {
-                    legacy_rag = true;
-                }
-                if index == 3 && existing == LEGACY_IGNORE {
-                    legacy_ignore = true;
-                }
-                if index == 0 {
-                    package_owned = true;
-                }
-                if index == 4 {
-                    rag_owned = true;
+                if fs::read(path)? != expected.as_bytes() {
+                    changes.push((path, expected, Some(crate::ops::backup_path(path))));
                 }
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => missing.push(path),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                changes.push((path, expected, None));
+            }
             Err(error) => return Err(error.into()),
         }
     }
+    let mut stale_lock = None;
     for name in ["package-lock.json", "node_modules", "rag_db"] {
         let path = directory.join(name);
         let metadata = match fs::symlink_metadata(&path) {
@@ -216,25 +195,16 @@ fn setup_files(
             Err(error) => return Err(error.into()),
         };
         eyre::ensure!(
-            package_owned
-                && (name != "rag_db" || rag_owned)
-                && if name == "package-lock.json" {
-                    metadata.is_file() && !metadata.file_type().is_symlink()
-                } else {
-                    metadata.is_dir() && !metadata.file_type().is_symlink()
-                },
-            "{} already exists and is not verified installer RAG data; not changing it",
+            if name == "package-lock.json" {
+                metadata.is_file()
+            } else {
+                metadata.is_dir()
+            },
+            "Unsafe RAG path {}",
             path.display()
         );
-        if name == "package-lock.json" {
-            let lock: Value = serde_json::from_slice(&fs::read(&path)?)
-                .wrap_err_with(|| format!("Invalid {}; not changing it", path.display()))?;
-            let package: Value = serde_json::from_str(PACKAGE)?;
-            eyre::ensure!(
-                lock["packages"][""]["dependencies"] == package["dependencies"],
-                "{} does not match the installer dependencies; not changing it",
-                path.display()
-            );
+        if name == "package-lock.json" && !lock_matches(&path)? {
+            stale_lock = Some(path);
         }
     }
     let jsonc = project.join(".opencode/opencode.jsonc");
@@ -277,16 +247,12 @@ fn setup_files(
     let servers = servers
         .as_object_mut()
         .ok_or_else(|| eyre::eyre!("OpenCode mcp.servers must be an object"))?;
-    eyre::ensure!(
-        !servers.contains_key("rag"),
-        "mcp.servers.rag already exists; not replacing it"
-    );
     servers.insert(
         "rag".into(),
         json!({"type": "local", "command": ["node", ".opencode/rag-cli.mjs", "mcp"]}),
     );
     if let Some(reference) = doc["providers"]["palantir-openai"]["settings"]["apiKey"].as_str()
-        && reference.starts_with("{file:/")
+        && (reference == "{file:./token}" || reference.starts_with("{file:/"))
     {
         doc["mcp"]["servers"]["rag"]["environment"] = json!({"OPENAI_API_KEY": reference});
     }
@@ -299,30 +265,28 @@ fn setup_files(
     if dry_run {
         return Ok((
             format!(
-                "Would {} RAG files and add the MCP server to OpenCode config:\n{paths}\nWould run npm install in .opencode and index this project.",
-                if replace_cli {
-                    "replace .opencode/rag-cli.mjs and reconcile the remaining"
-                } else if reused > 0 {
-                    "reuse matching or create missing"
-                } else {
-                    "create"
-                }
+                "Would reuse matching RAG files, create missing files, back up and replace changed files, and set the RAG MCP server:\n{paths}\nWould run npm install in .opencode and index this project."
             ),
             config,
             original,
             doc,
         ));
     }
-    fs::create_dir_all(project.join(".opencode"))?;
+    fs::create_dir_all(&directory)?;
     let mut created = Vec::new();
+    let mut backups = Vec::new();
     let result = (|| -> eyre::Result<()> {
-        for (path, text) in &files {
-            if !missing.contains(&path) {
-                continue;
+        for (path, text, backup) in changes {
+            if let Some(backup) = backup {
+                fs::rename(path, &backup)?;
+                backups.push((path, backup));
             }
             let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
-            created.push(path.clone());
+            created.push(path);
             file.write_all(text.as_bytes())?;
+        }
+        if let Some(lock) = stale_lock {
+            fs::rename(&lock, crate::ops::backup_path(&lock))?;
         }
         Ok(())
     })();
@@ -330,19 +294,10 @@ fn setup_files(
         for path in created {
             let _ = fs::remove_file(path);
         }
+        for (path, backup) in backups {
+            fs::rename(backup, path)?;
+        }
         return Err(e);
-    }
-    for (upgrade, index) in [(replace_cli, 2), (legacy_ignore, 3), (legacy_rag, 4)] {
-        if !upgrade {
-            continue;
-        }
-        let (path, text) = &files[index];
-        let backup = crate::ops::backup_path(path);
-        fs::rename(path, &backup)?;
-        if let Err(error) = fs::write(path, text) {
-            fs::rename(&backup, path)?;
-            return Err(error.into());
-        }
     }
     Ok((paths, config, original, doc))
 }
@@ -356,30 +311,25 @@ fn activate_config(config: &Path, original: Option<&str>, doc: &Value) -> eyre::
     );
     let staged = crate::ops::backup_path(config);
     let text = if config.extension().is_some_and(|ext| ext == "jsonc") {
+        use jsonc_parser::json;
         let root = jsonc_parser::cst::CstRootNode::parse(original.unwrap(), &Default::default())?;
-        let object = root.object_value_or_set();
-        let mcp = if let Some(prop) = object.get("mcp") {
-            prop.object_value().unwrap()
+        let servers = root
+            .object_value_or_set()
+            .object_value_or_set("mcp")
+            .object_value_or_set("servers");
+        let rag = json!({"type": "local", "command": ["node", ".opencode/rag-cli.mjs", "mcp"]});
+        if let Some(prop) = servers.get("rag") {
+            prop.set_value(rag);
         } else {
-            object.append("mcp", jsonc_parser::json!({}));
-            object.get("mcp").unwrap().object_value().unwrap()
-        };
-        let servers = if let Some(prop) = mcp.get("servers") {
-            prop.object_value().unwrap()
-        } else {
-            mcp.append("servers", jsonc_parser::json!({}));
-            mcp.get("servers").unwrap().object_value().unwrap()
-        };
-        servers.append(
-            "rag",
-            jsonc_parser::cst::CstInputValue::Object(vec![
-                ("type".into(), "local".into()),
-                (
-                    "command".into(),
-                    vec!["node", ".opencode/rag-cli.mjs", "mcp"].into(),
-                ),
-            ]),
-        );
+            servers.append("rag", rag);
+        }
+        if let Some(reference) =
+            doc["mcp"]["servers"]["rag"]["environment"]["OPENAI_API_KEY"].as_str()
+        {
+            servers
+                .object_value_or_set("rag")
+                .append("environment", json!({"OPENAI_API_KEY": reference}));
+        }
         root.to_string()
     } else {
         format!("{}\n", serde_json::to_string_pretty(doc)?)
@@ -485,7 +435,8 @@ mod tests {
                     .starts_with("rag.json.backup-"))
         );
         fs::write(&config, "{}").unwrap();
-        assert!(setup_files(&root, "https://example.com", false).is_err());
+        setup_files(&root, "https://example.com", false).unwrap();
+        assert_eq!(crate::stack::read_config(&config).unwrap(), upgraded);
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -571,7 +522,7 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
     #[test]
-    fn preview_is_read_only_and_preserves_conflicts() {
+    fn preview_is_read_only_even_with_modified_files() {
         let root = crate::ops::backup_path(&std::env::temp_dir().join("rag-setup-test"));
         fs::create_dir(&root).unwrap();
         let preview = setup(&root, "https://example.com", true, |_, _| unreachable!()).unwrap();
@@ -579,7 +530,8 @@ mod tests {
         assert!(!root.join(".opencode").exists());
         fs::create_dir(root.join(".opencode")).unwrap();
         fs::write(root.join(".opencode/rag.json"), "keep").unwrap();
-        assert!(setup(&root, "https://example.com", true, |_, _| unreachable!()).is_err());
+        let preview = setup(&root, "https://example.com", true, |_, _| unreachable!()).unwrap();
+        assert!(preview.contains("replace changed files"));
         assert_eq!(
             fs::read_to_string(root.join(".opencode/rag.json")).unwrap(),
             "keep"
@@ -588,7 +540,7 @@ mod tests {
     }
 
     #[test]
-    fn setup_preserves_other_mcp_servers_and_refuses_reruns() {
+    fn setup_preserves_other_mcp_servers_on_reruns() {
         let root = crate::ops::backup_path(&std::env::temp_dir().join("rag-setup-test"));
         fs::create_dir(&root).unwrap();
         fs::create_dir(root.join(".opencode")).unwrap();
@@ -596,6 +548,7 @@ mod tests {
         let (_, config, original, doc) = setup_files(&root, "https://example.com", false).unwrap();
         assert!(serde_json::from_str::<Value>(&fs::read_to_string(&config).unwrap()).unwrap()["mcp"]["servers"].get("rag").is_none());
         activate_config(&config, original.as_deref(), &doc).unwrap();
+        setup(&root, "https://example.com", false, |_, _| Ok(())).unwrap();
         let doc: Value = serde_json::from_str(
             &fs::read_to_string(root.join(".opencode/opencode.json")).unwrap(),
         )
@@ -603,7 +556,6 @@ mod tests {
         assert_eq!(doc["model"], "test/model");
         assert_eq!(doc["mcp"]["servers"]["other"]["command"][0], "other");
         assert_eq!(doc["mcp"]["servers"]["rag"]["command"][2], "mcp");
-        assert!(setup_files(&root, "https://example.com", false).is_err());
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -615,7 +567,7 @@ mod tests {
         let path = root.join(".opencode/opencode.jsonc");
         fs::write(
             &path,
-            "{\n  // keep this note\n  \"model\": \"test/model\",\n}\n",
+            "{\n  // keep this note\n  \"mcp\": {\"servers\": {\"rag\": {\"command\": [\"old\"]}}},\n}\n",
         )
         .unwrap();
         let (_, config, original, doc) = setup_files(&root, "https://example.com", false).unwrap();
@@ -624,6 +576,8 @@ mod tests {
         let result = fs::read_to_string(&path).unwrap();
         assert!(result.contains("// keep this note"));
         assert!(result.contains("rag-cli.mjs"));
+        assert_eq!(result.matches("\"rag\"").count(), 1);
+        assert!(!result.contains("old"));
         assert!(!root.join(".opencode/opencode.json").exists());
         fs::remove_dir_all(root).unwrap();
     }
@@ -684,30 +638,34 @@ mod tests {
     }
 
     #[test]
-    fn retry_rejects_unrelated_or_modified_artifacts() {
+    fn setup_replaces_all_modified_files_before_npm_and_retires_stale_locks() {
         let root = crate::ops::backup_path(&std::env::temp_dir().join("rag-conflict-test"));
         fs::create_dir(&root).unwrap();
         fs::create_dir(root.join(".opencode")).unwrap();
         let directory = root.join(".opencode");
         let lock = directory.join("package-lock.json");
-        fs::write(&lock, "not ours").unwrap();
-        assert!(setup_files(&root, "https://example.com", false).is_err());
-        assert!(!directory.join("package.json").exists());
-        fs::remove_file(&lock).unwrap();
-        setup_files(&root, "https://example.com", false).unwrap();
-        fs::write(&lock, r#"{"packages":{"":{"dependencies":{"other":"1"}}}}"#).unwrap();
-        assert!(setup_files(&root, "https://example.com", false).is_err());
-        assert_eq!(
-            fs::read_to_string(&lock).unwrap(),
-            r#"{"packages":{"":{"dependencies":{"other":"1"}}}}"#
-        );
-        fs::remove_file(&lock).unwrap();
-        fs::write(directory.join("rag.json"), "custom").unwrap();
-        assert!(setup_files(&root, "https://example.com", true).is_err());
-        assert_eq!(
-            fs::read_to_string(directory.join("rag.json")).unwrap(),
-            "custom"
-        );
+        let url = "https://example.com";
+        for old_lock in [
+            "invalid",
+            r#"{"packages":{"":{"dependencies":{"other":"1"}}}}"#,
+        ] {
+            fs::write(&lock, old_lock).unwrap();
+            for (path, _) in files(&root, url) {
+                fs::write(path, b"custom\xff").unwrap();
+            }
+            setup_files(&root, url, true).unwrap();
+            assert_eq!(fs::read_to_string(&lock).unwrap(), old_lock);
+            setup(&root, url, false, |_, _| {
+                assert!(!lock.exists());
+                for (path, text) in files(&root, url) {
+                    assert_eq!(fs::read_to_string(path).unwrap(), text);
+                }
+                Ok(())
+            })
+            .unwrap();
+        }
+        fs::create_dir(&lock).unwrap();
+        assert!(setup_files(&root, url, false).is_err());
         fs::remove_dir_all(root).unwrap();
     }
 }
