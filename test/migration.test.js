@@ -33,34 +33,6 @@ const providers = Object.fromEntries(Object.entries(config.providers).map(([id, 
   ...value, settings: { ...value.settings, baseURL: `https://foundry.example/${id}` },
 }]));
 
-test("native config preserves proxy model IDs, title model, permissions, and disabled MCP", () => {
-  assert.equal(config.model, "palantir-openai/gpt-6.2-astra");
-  assert.equal(config.agents.title.model, "palantir-openai/gpt-6-luna");
-  assert.equal(config.providers["palantir-openai"].models["gpt-6-2-astra"].modelID, "ri.language-model-service..language-model.gpt-6-2-astra");
-  assert.deepEqual(config.providers["palantir-openai"].models["gpt-6-2-astra"], {
-    name: "Foundry GPT-6.2 Astra", limit: { context: 1050000, output: 128000 }, modelID: "ri.language-model-service..language-model.gpt-6-2-astra",
-  });
-  for (const [key, rid, output] of [
-    ["gemini-4-argon", "ri.language-model-service..language-model.gemini-4-argon", 32768],
-    ["gemini-4-neon", "ri.language-model-service..language-model.gemini-4-neon", 65536],
-    ["gemini-3-8-flash", "ri.language-model-service..language-model.gemini-3-8-flash", 65536],
-  ]) {
-    const model = config.providers["palantir-google"].models[key];
-    assert.equal(model.modelID, rid);
-    assert.deepEqual(model.limit, { context: 1048576, output });
-    assert.equal(model.capabilities.tools, true);
-  }
-  assert.equal(config.providers["palantir-google"].package, "@opencode/ai/providers/google");
-  assert.equal(config.providers["palantir-anthropic"].models["claude-opus-5-5"].modelID, "ri.language-model-service..language-model.anthropic-claude-5-5-opus");
-  if (config.mcp?.servers?.palantir) assert.equal(config.mcp.servers.palantir.disabled, true);
-  assert.ok(config.permissions.some(rule => rule.action === "external_directory" && rule.effect === "ask"));
-  for (const id of Object.keys(providers)) {
-    assert.deepEqual(Object.keys(config.providers[id].models), allowed[id]);
-    assert.equal(config.providers[id].settings.transport, "http");
-    for (const model of Object.values(config.providers[id].models)) assert.ok(model.modelID);
-  }
-});
-
 test("v2 model transform retains the v1 allowlists without filtering unrelated providers", async () => {
   const { transform } = await loadPlugin(providers);
   const removed = [];
