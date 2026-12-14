@@ -503,25 +503,17 @@ pub fn write_project(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
     }
-    let existing_ignore = match fs::read_to_string(&ignore) {
-        Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+    let existing_ignore = match fs::read(&ignore) {
+        Ok(bytes) => Some(bytes),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => return Err(error.into()),
     };
-    const RULES: &str = "*\n!commands/\n!commands/**\n";
-    if !existing_ignore.ends_with(RULES) {
+    if existing_ignore.as_deref() != Some(rag::IGNORE.as_bytes()) {
         let staged_ignore = ops::backup_path(&ignore);
-        fs::write(
-            &staged_ignore,
-            format!(
-                "{existing_ignore}{}{RULES}",
-                if existing_ignore.is_empty() || existing_ignore.ends_with('\n') {
-                    ""
-                } else {
-                    "\n"
-                }
-            ),
-        )?;
+        fs::write(&staged_ignore, rag::IGNORE)?;
+        if existing_ignore.is_some() {
+            fs::hard_link(&ignore, ops::backup_path(&ignore))?;
+        }
         fs::rename(staged_ignore, &ignore)?;
     }
     let target = project.path.join(".opencode/opencode.json");
@@ -658,10 +650,9 @@ mod tests {
             private_token(&root.join(".opencode/token")).unwrap(),
             "private"
         );
-        assert!(
-            fs::read_to_string(root.join(".opencode/.gitignore"))
-                .unwrap()
-                .ends_with("*\n!commands/\n!commands/**\n")
+        assert_eq!(
+            fs::read_to_string(root.join(".opencode/.gitignore")).unwrap(),
+            rag::IGNORE
         );
         assert!(
             Command::new("git")
