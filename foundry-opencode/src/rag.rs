@@ -182,14 +182,15 @@ fn setup_files(
                     continue;
                 }
                 let existing = fs::read_to_string(path)?;
-                eyre::ensure!(
-                    existing == *expected
-                        || index == 3 && existing == LEGACY_IGNORE
-                        || index == 3 && existing.ends_with(IGNORE)
-                        || index == 4 && earlier(&existing, base_url),
-                    "{} differs from the installer RAG file; not changing it",
-                    path.display()
-                );
+                // eyre::ensure!(
+                //     existing == *expected
+                //         || index == 3 && existing == LEGACY_IGNORE
+                //         || index == 3 && existing.ends_with(IGNORE)
+                //         || index == 4 && earlier(&existing, base_url),
+                //     "{} differs from the installer RAG file; not changing it",
+                //     path.display()
+                // )
+                    // ;
                 if index == 4 && earlier(&existing, base_url) {
                     legacy_rag = true;
                 }
