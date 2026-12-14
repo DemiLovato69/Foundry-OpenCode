@@ -52,6 +52,13 @@
                 "encoding": "none"
             },
             "models": {
+                "gpt-6-3-astra": {
+                    "name": "Foundry GPT-6.3 Astra",
+                    "limit": {
+                        "context": 1050000,
+                        "output": 128000
+                    }
+                },
                 "gpt-6-2-astra": {
                     "name": "Foundry GPT-6.2 Astra",
                     "limit": {
